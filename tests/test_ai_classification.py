@@ -238,3 +238,31 @@ def test_provider_errors_are_returned_without_details(monkeypatch):
 	assert response.json() == {
 		"detail": "The classification provider is temporarily unavailable"
 	}
+
+def test_gemini_fallback_keys_are_tried_in_order(monkeypatch):
+	from types import SimpleNamespace
+
+	from app.services import ai_classification
+
+	monkeypatch.setattr(
+		ai_classification,
+		"get_settings",
+		lambda: SimpleNamespace(gemini_fallback_api_keys=" key-b , ,key-c"),
+	)
+	tried = []
+
+	def fake_completion(provider, *_args):
+		tried.append((provider["name"], provider.get("api_key")))
+		if provider.get("api_key") != "key-c":
+			raise ai_classification.AIProviderError("out of quota")
+		return "answer"
+
+	monkeypatch.setattr(ai_classification, "structured_completion", fake_completion)
+	settings = default_runtime_settings().model_copy(update={"provider_order": ["gemini"]})
+
+	assert ai_classification.complete_with_fallback(settings, "", "", object, "test") == "answer"
+	assert tried == [
+		("Gemini", None),
+		("Gemini (fallback key 1)", "key-b"),
+		("Gemini (fallback key 2)", "key-c"),
+	]

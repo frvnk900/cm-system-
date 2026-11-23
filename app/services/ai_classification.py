@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Callable
-from typing import Any, TypedDict, TypeVar
+from typing import Any, NotRequired, TypedDict, TypeVar
 
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel
@@ -72,29 +72,50 @@ class _Provider(TypedDict):
 	model: str
 	base_url: str | None
 	extra_params: dict[str, Any]
+	# Set for a fallback key; otherwise the key is read from key_env.
+	api_key: NotRequired[str]
 
 
 def _providers(settings: RuntimeSettings) -> list[_Provider]:
 	"""Providers in the order the admin portal says to try them."""
-	available: dict[str, _Provider] = {
-		"openai": {
-			"name": "OpenAI",
-			"key_env": "OPENAI_API_KEY",
-			"model": settings.openai_model,
-			"base_url": None,
-			"extra_params": {},
-		},
-		"gemini": {
-			"name": "Gemini",
-			"key_env": "GEMINI_API_KEY",
-			"model": settings.gemini_model,
-			"base_url": GEMINI_BASE_URL,
-			# Gemini's thinking tokens count against max_completion_tokens;
-			# keep them small so the structured output is not truncated.
-			"extra_params": {"reasoning_effort": settings.gemini_reasoning_effort},
-		},
+	gemini: _Provider = {
+		"name": "Gemini",
+		"key_env": "GEMINI_API_KEY",
+		"model": settings.gemini_model,
+		"base_url": GEMINI_BASE_URL,
+		# Gemini's thinking tokens count against max_completion_tokens;
+		# keep them small so the structured output is not truncated.
+		"extra_params": {"reasoning_effort": settings.gemini_reasoning_effort},
 	}
-	return [available[name] for name in settings.provider_order]
+	fallback_keys = [
+		key.strip()
+		for key in (get_settings().gemini_fallback_api_keys or "").split(",")
+		if key.strip()
+	]
+	available: dict[str, list[_Provider]] = {
+		"openai": [
+			{
+				"name": "OpenAI",
+				"key_env": "OPENAI_API_KEY",
+				"model": settings.openai_model,
+				"base_url": None,
+				"extra_params": {},
+			}
+		],
+		"gemini": [
+			gemini,
+			*(
+				{
+					**gemini,
+					"name": f"Gemini (fallback key {number})",
+					"key_env": "GEMINI_FALLBACK_API_KEYS",
+					"api_key": key,
+				}
+				for number, key in enumerate(fallback_keys, start=1)
+			),
+		],
+	}
+	return [provider for name in settings.provider_order for provider in available[name]]
 
 
 def structured_completion(
@@ -107,7 +128,9 @@ def structured_completion(
 ) -> ParsedT:
 	"""Ask one provider for output matching ``response_format``."""
 	name = provider["name"]
-	api_key = getattr(get_settings(), provider["key_env"].lower())
+	api_key = provider.get("api_key") or getattr(
+		get_settings(), provider["key_env"].lower()
+	)
 	if not api_key:
 		raise AIConfigurationError(f"{provider['key_env']} is not configured")
 

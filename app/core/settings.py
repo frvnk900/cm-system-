@@ -17,6 +17,9 @@ class Settings(BaseSettings):
 	# Secrets: shown masked in the admin portal, edited only in .env.
 	openai_api_key: str | None = None
 	gemini_api_key: str | None = None
+	# More Gemini keys, comma-separated, tried in order when a key is out of
+	# quota or busy. Keys from separate Google projects each get their own quota.
+	gemini_fallback_api_keys: str | None = None
 	meta_access_token: str | None = None
 	# Clients (the Sheet) must send this as the X-API-Key header once it is set.
 	api_key: str | None = None
