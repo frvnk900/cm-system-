@@ -35,7 +35,7 @@ def get_all_comments_from_a_post(
 	max_items: int | None = None,
 	newer_than: datetime | None = None,
 ) -> list[dict[str, Any]]:
-	"""Return comments on a post, following Graph API pagination.
+	"""Return comments on a post, replies included, following Graph API pagination.
 
 	With ``newer_than``, comments are read newest first and reading stops at
 	the first comment written before that time.
@@ -45,6 +45,8 @@ def get_all_comments_from_a_post(
 	params: dict[str, Any] | None = {
 		"access_token": page_access_token,
 		"fields": COMMENT_FIELDS,
+		# "stream" returns replies to comments too; the default is top-level only.
+		"filter": "stream",
 		"limit": 100,
 	}
 	if newer_than is not None:

@@ -27,6 +27,7 @@ from app.services.get_pages_ import (
 
 logger = logging.getLogger(__name__)
 PAGE_FIELDS_WITH_INSTAGRAM = f"{PAGE_FIELDS},instagram_business_account{{id,username}}"
+IG_COMMENT_FIELDS = "id,text,username,timestamp"
 
 
 def get_pages_with_instagram(user_access_token: str) -> list[dict[str, Any]]:
@@ -100,33 +101,35 @@ def get_instagram_comments(
 	newer_than: datetime,
 	max_items: int,
 ) -> list[dict[str, Any]]:
-	"""Return top-level comments on a media item written after ``newer_than``."""
+	"""Return comments and their replies on a media item written after ``newer_than``."""
 	if not media.get("comments_count"):
 		return []  # saves a request for posts nobody commented on
 	comments: list[dict[str, Any]] = []
 	with httpx.Client(timeout=META_HTTP_TIMEOUT) as client:
-		for item in _paginate(
+		for top in _paginate(
 			client,
 			f"{META_GRAPH_URL}/{media['id']}/comments",
 			{
 				"access_token": page_access_token,
-				"fields": "id,text,username,timestamp",
+				"fields": f"{IG_COMMENT_FIELDS},replies{{{IG_COMMENT_FIELDS}}}",
 				"limit": 50,
 			},
 		):
-			written = parse_meta_time(item.get("timestamp"))
-			if written is None or written < newer_than:
-				continue  # comment order isn't guaranteed; filter each one
-			comments.append(
-				{
-					"id": item.get("id"),
-					"message": item.get("text") or "",
-					"from": {"name": item.get("username")} if item.get("username") else None,
-					"created_time": item.get("timestamp"),
-					"permalink_url": media.get("permalink") or "",
-					"platform": "instagram",
-				}
-			)
-			if len(comments) >= max_items:
-				break
+			# A reply can be new on an old comment, so each one is checked on its own.
+			for item in [top, *top.get("replies", {}).get("data", [])]:
+				written = parse_meta_time(item.get("timestamp"))
+				if written is None or written < newer_than:
+					continue  # comment order isn't guaranteed; filter each one
+				comments.append(
+					{
+						"id": item.get("id"),
+						"message": item.get("text") or "",
+						"from": {"name": item.get("username")} if item.get("username") else None,
+						"created_time": item.get("timestamp"),
+						"permalink_url": media.get("permalink") or "",
+						"platform": "instagram",
+					}
+				)
+				if len(comments) >= max_items:
+					return comments
 	return comments
