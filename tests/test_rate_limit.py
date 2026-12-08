@@ -182,3 +182,20 @@ def test_calls_resume_after_the_cooldown(monkeypatch, database):
 
 	assert ai.collect_page_comments(database, "page_1", _stored_page(), SETTINGS) is not None
 	assert meta.calls
+
+
+def test_older_posts_are_checked_only_once_in_a_while(monkeypatch, database):
+	now = datetime.now(timezone.utc)
+	old_post = {
+		"id": "post_old",
+		"message": "Old",
+		"created_time": (now - timedelta(days=120)).isoformat(),
+		"updated_time": _recent(),
+	}
+	Meta(monkeypatch, posts=[old_post])
+	page = _stored_page()
+
+	assert ai.collect_page_comments(database, "page_1", page, SETTINGS) is not None
+	database.query(PageFetchCache).delete()
+	database.commit()
+	assert ai.collect_page_comments(database, "page_1", page, SETTINGS) is None

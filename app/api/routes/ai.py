@@ -11,7 +11,9 @@ from app.api.db.app_settings_ import load_runtime_settings
 from app.api.db.classified_comments_ import body_hash, load_classified, save_classified
 from app.api.db.db import get_db
 from app.api.db.fetch_state_ import (
+	deep_scan_due,
 	load_page_cache,
+	mark_deep_scan,
 	meta_cooldown_until,
 	save_page_cache,
 	start_meta_cooldown,
@@ -49,6 +51,11 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/ai", tags=["ai"])
 # Upper bound on posts read per page per run (newest first).
 MAX_POSTS_SCANNED = 100
+# Every so often a run also looks for new comments on much older Facebook posts.
+# Keep the interval well under lookback_days, or comments can slip between checks.
+DEEP_SCAN_EVERY = timedelta(hours=12)
+DEEP_SCAN_POST_DAYS = 365
+DEEP_SCAN_MAX_POSTS = 600
 # Moderation and sentiment for a page share one Meta fetch for this long.
 FETCH_CACHE_TTL = timedelta(minutes=10)
 # After Meta reports a request limit, make no Meta calls for this long.
@@ -126,22 +133,27 @@ def _build_page_request(
 	access_token: str,
 	settings: RuntimeSettings,
 	instagram_id: str | None = None,
+	deep: bool = False,
 ) -> ClassificationRequest | None:
 	"""Collect comments written recently, on any post from the post window.
 
 	Comments are selected by when they were written (``lookback_days``), not by
 	the age of their post, so new comments on older posts are still checked.
 	With ``instagram_id``, the linked Instagram account is included too.
+	With ``deep``, Facebook posts from the last year are looked through as well.
 	Returns None when there is nothing to classify.
 	"""
 	max_items = settings.max_comments_per_run
 	now = datetime.now(timezone.utc)
 	comment_window_start = now - timedelta(days=settings.lookback_days)
-	post_window_start = now - timedelta(days=settings.post_lookback_days)
+	recent_posts_start = now - timedelta(days=settings.post_lookback_days)
+	post_window_start = recent_posts_start
+	if deep:
+		post_window_start = min(recent_posts_start, now - timedelta(days=DEEP_SCAN_POST_DAYS))
 	posts_from_meta = get_page_posts(
 		page_id,
 		access_token,
-		max_items=MAX_POSTS_SCANNED,
+		max_items=DEEP_SCAN_MAX_POSTS if deep else MAX_POSTS_SCANNED,
 		since=int(post_window_start.timestamp()),
 		until=int(now.timestamp()),
 	)
@@ -189,7 +201,7 @@ def _build_page_request(
 			instagram_id,
 			page_id,
 			access_token,
-			post_window_start,
+			recent_posts_start,
 			comment_window_start,
 			max_items,
 			posts_by_id,
@@ -365,17 +377,22 @@ def collect_page_comments(
 	if paused_until is not None:
 		raise _rate_limited(paused_until)
 
+	deep = deep_scan_due(database, page_id, DEEP_SCAN_EVERY)
 	try:
 		name, token = _page_credentials(database, page_id, stored_page)
 		try:
-			request = _build_page_request(page_id, name, token, settings, instagram_id=instagram_id)
+			request = _build_page_request(
+				page_id, name, token, settings, instagram_id=instagram_id, deep=deep
+			)
 		except MetaAuthError:
 			if stored_page is None:
 				raise
 			# The saved token stopped working: get a new one, save it, try once more.
 			logger.warning("Saved page token for %s was rejected; refreshing it", page_id)
 			name, token = _page_credentials(database, page_id, stored_page, refresh=True)
-			request = _build_page_request(page_id, name, token, settings, instagram_id=instagram_id)
+			request = _build_page_request(
+				page_id, name, token, settings, instagram_id=instagram_id, deep=deep
+			)
 	except MetaRateLimitError as error:
 		until = start_meta_cooldown(database, RATE_LIMIT_COOLDOWN_MINUTES)
 		logger.warning("Meta request limit reached (%s); pausing until %s", error, until)
@@ -384,6 +401,8 @@ def collect_page_comments(
 	save_page_cache(
 		database, page_id, signature, request.model_dump(mode="json") if request else None
 	)
+	if deep:
+		mark_deep_scan(database, page_id)
 	return request
 
 

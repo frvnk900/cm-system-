@@ -9,12 +9,19 @@ from sqlalchemy.orm import Session
 from app.api.db.app_settings_ import load_runtime_settings
 from app.api.db.comment_sentiments_ import load_sentiments, save_sentiments
 from app.api.db.db import get_db
+from app.api.db.fetch_state_ import meta_cooldown_until, start_meta_cooldown
 from app.api.db.page_access_ import (
 	get_all_page_access_tokens,
 	get_page_access_token,
 )
-from app.api.routes.ai import collect_page_comments
+from app.api.routes.ai import (
+	RATE_LIMIT_COOLDOWN_MINUTES,
+	_rate_limited,
+	collect_page_comments,
+)
 from app.api.schema.ai_model import CommentSentiment
+from app.api.schema.classified_comment_model import ClassifiedComment
+from app.api.schema.comment_sentiment_model import CommentSentimentRecord
 from app.api.schema.pages_model import Page
 from app.services.ai_classification import (
 	AIConfigurationError,
@@ -32,6 +39,7 @@ from app.services.get_pages_ import (
 	MetaAPIError,
 	MetaAPIRequestError,
 	MetaAuthError,
+	MetaRateLimitError,
 	get_page,
 )
 
@@ -228,6 +236,19 @@ def _fresh_page_token(page_id: str) -> str | None:
 		return None
 
 
+# How Meta words a delete of a comment that no longer exists.
+ALREADY_GONE = ("does not exist", "unsupported delete request")
+
+
+def _page_of_comment(database: Session, comment_id: str) -> str | None:
+	"""The page a comment came from, as recorded when it was checked."""
+	for model in (ClassifiedComment, CommentSentimentRecord):
+		page_id = database.scalar(select(model.page_id).where(model.comment_id == comment_id))
+		if page_id:
+			return page_id
+	return None
+
+
 @router.delete("/{comment_id}", response_model=dict)
 def remove_comment(
 	comment_id: str,
@@ -235,26 +256,33 @@ def remove_comment(
 	page_id: str | None = Query(None),
 ) -> dict:
 	"""Delete one comment by its Meta comment id."""
-	try:
-		if page_id:
-			# Saved page token first (no extra request); a fresh one only if it was rejected.
-			saved_token = get_page_access_token(database, page_id)
-			if saved_token:
-				try:
-					return delete_comment(comment_id, saved_token)
-				except MetaAuthError as error:
-					logger.warning("Saved page token for %s was rejected: %s", page_id, error)
-			fresh_token = _fresh_page_token(page_id)
-			if not fresh_token:
-				raise HTTPException(status_code=404, detail="No working access token for this page")
-			return delete_comment(comment_id, fresh_token)
-		for page_access_token in _get_tokens(database, None):
-			try:
-				return delete_comment(comment_id, page_access_token)
-			except MetaAPIError:
-				continue
+	paused_until = meta_cooldown_until(database)
+	if paused_until is not None:
+		raise _rate_limited(paused_until)
+	# Only the comment's own page can delete it. Trying every page's token
+	# instead cost dozens of Meta calls per delete and hit the app's limit.
+	page_id = page_id or _page_of_comment(database, comment_id)
+	if not page_id:
 		raise HTTPException(status_code=404, detail="Comment was not found")
+	try:
+		# Saved page token first (no extra request); a fresh one only if it was rejected.
+		saved_token = get_page_access_token(database, page_id)
+		if saved_token:
+			try:
+				return delete_comment(comment_id, saved_token)
+			except MetaAuthError as error:
+				logger.warning("Saved page token for %s was rejected: %s", page_id, error)
+		fresh_token = _fresh_page_token(page_id)
+		if not fresh_token:
+			raise HTTPException(status_code=404, detail="No working access token for this page")
+		return delete_comment(comment_id, fresh_token)
+	except MetaRateLimitError as error:
+		until = start_meta_cooldown(database, RATE_LIMIT_COOLDOWN_MINUTES)
+		logger.warning("Meta request limit reached on delete (%s); pausing until %s", error, until)
+		raise _rate_limited(until) from error
 	except MetaAPIError as error:
+		if any(text in str(error).lower() for text in ALREADY_GONE):
+			raise HTTPException(status_code=404, detail="Comment was not found") from error
 		logger.warning("Meta comment delete failed: %s", error)
 		# Facebook's reason (expired token, missing permission, already deleted…).
 		raise HTTPException(

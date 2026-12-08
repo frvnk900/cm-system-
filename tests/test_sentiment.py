@@ -43,6 +43,7 @@ def _client(monkeypatch, classify) -> TestClient:
 	monkeypatch.setattr(ai, "get_page", lambda page_id, token: {"name": "Lilongwe", "access_token": "p"})
 	monkeypatch.setattr(ai, "_build_page_request", lambda *args, **kwargs: _request())
 	monkeypatch.setattr(ai, "load_page_cache", lambda *args: None)
+	monkeypatch.setattr(ai, "deep_scan_due", lambda *args: False)
 	monkeypatch.setattr(ai, "save_page_cache", lambda *args: None)
 	monkeypatch.setattr(ai, "meta_cooldown_until", lambda _db: None)
 	cached_row = SimpleNamespace(sentiment="neutral", confidence=0.9, reason="A question.")

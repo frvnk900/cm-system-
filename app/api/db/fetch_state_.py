@@ -57,3 +57,22 @@ def start_meta_cooldown(database: Session, minutes: int) -> datetime:
 	database.merge(ServiceState(key=COOLDOWN_KEY, value=until.isoformat()))
 	database.commit()
 	return until
+
+
+def deep_scan_due(database: Session, page_id: str, every: timedelta) -> bool:
+	"""Whether a page's older posts have not been checked for ``every``."""
+	row = database.get(ServiceState, f"deep_scan:{page_id}")
+	if row is None:
+		return True
+	try:
+		last = _aware(datetime.fromisoformat(row.value))
+	except ValueError:
+		return True
+	return datetime.now(timezone.utc) - last >= every
+
+
+def mark_deep_scan(database: Session, page_id: str) -> None:
+	database.merge(
+		ServiceState(key=f"deep_scan:{page_id}", value=datetime.now(timezone.utc).isoformat())
+	)
+	database.commit()
